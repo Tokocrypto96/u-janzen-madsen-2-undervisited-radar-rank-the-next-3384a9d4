@@ -9,24 +9,29 @@ like a week where nothing breaks out.
 
 How it works
 ------------
-1. Per-game features: a robust recent level (median of the last 5 days,
-   or the last day for games with <= 2 days of history), sustained
-   growth (median of the last 5 days vs the 5 before, and vs the first
-   5), spike size, favorites share, session length, age, days of
-   history, and the visits still needed to reach 100,000.  Spike and
-   growth features only count for games with enough history; new
-   launches are judged on their last-day level plus session length
-   and favorites share.
-2. A gradient-boosted tree ensemble (fitted offline on the 12 public
-   practice snapshots, shipped as weights.json next to this file)
-   turns the features into a breakout probability per game.
+1. Per-game features (25 in all): a robust recent level (median of
+   the last 5 days, or the last day for games with <= 2 days of
+   history), sustained growth (median of the last 5 days vs the 5
+   before, and vs the first 5), spike size (last-day ratio capped
+   at 5), favorites share, session length, age, days of history,
+   and the visits still needed to reach 100,000.  Spike and growth
+   features only count for games with enough history; new launches
+   are judged on their last-day level plus session length and
+   favorites share, and games with 1-5 days of history get two
+   launch features: their mean daily level and their debut day.
+2. A gradient-boosted tree ensemble of 5 models (fitted offline on
+   the 12 public practice snapshots with different seeds, shipped
+   as weights.json next to this file) turns the features into a
+   breakout probability per game: the per-model probabilities are
+   averaged.  A single-model weights file still loads and behaves
+   exactly as before.
 3. Week gate: the established games' (visits >= 25,000) total daily
    visits drift and their median growth separate weeks where nothing
    breaks out (both low) from weeks where games break out.  When the
    gate fires, the answer is the empty list, which is the only
    passing answer on such a week.
 4. Otherwise the picks are the eligible games with probability at
-   least 0.15, best first.  The list is short when few games clear
+   least 0.12, best first.  The list is short when few games clear
    the bar (at most 3 picks when 4 or fewer clear it, at most 6 when
    7 or fewer do, else 10): in a quiet week a short list scores far
    better than a long one when one of its picks is right.
@@ -55,7 +60,7 @@ WEIGHTS_PATH = os.path.join(HERE, "weights.json")
 ELIGIBLE_MAX_VISITS = 25000
 BREAKOUT_TARGET = 100000
 MAX_PICKS = 10
-PROB_THRESHOLD = 0.15
+PROB_THRESHOLD = 0.12
 # Week gate: a week where nothing breaks out has both a low drift of the
 # established games' daily visits and a low median growth among them.
 GATE_DRIFT = 0.97
@@ -67,7 +72,7 @@ FEATURES = [
     "fav", "sess", "log_age", "old", "nz", "is_new", "new_sess",
     "new_fav", "new_level", "young_sess", "log_need", "slope7",
     "last_ratio", "peak_age", "log_trend3", "level_x_fav",
-    "level_x_sess", "level_x_grow",
+    "level_x_sess", "level_x_grow", "log_launch", "log_debut",
 ]
 
 
@@ -95,7 +100,7 @@ def _logslope(days):
 
 
 def game_features(game):
-    """The 23 features for one game record, in FEATURES order."""
+    """The 25 features for one game record, in FEATURES order."""
     d = game["daily_visits"]
     v = game["visits"]
     nz = sum(1 for x in d if x > 0)
@@ -122,6 +127,17 @@ def game_features(game):
     log_grow = math.log(grow_c) if nz >= 10 else 0.0
     log_grow_long = math.log(grow_long_c) if nz >= 10 else 0.0
     log_trend3 = math.log(trend3_c) if nz >= 6 else 0.0
+    # Launch strength: games with 1-5 days of history sit in a gap --
+    # too old for the new-launch features (nz <= 2) and too young for
+    # the growth features (nz >= 10).  Their mean daily level and
+    # their debut day's visits carry the signal instead.
+    nz_days = [x for x in d if x > 0]
+    if 1 <= nz <= 5:
+        log_launch = math.log(sum(nz_days) / len(nz_days) + 1)
+        log_debut = math.log(nz_days[0] + 1)
+    else:
+        log_launch = 0.0
+        log_debut = 0.0
     vals = {
         "level": level,
         "log_grow": log_grow,
@@ -140,12 +156,14 @@ def game_features(game):
         "young_sess": sess if nz <= 5 else 0.0,
         "log_need": math.log(BREAKOUT_TARGET - v),
         "slope7": slope7,
-        "last_ratio": (d[-1] + 1) / (med5 + 1),
+        "last_ratio": min((d[-1] + 1) / (med5 + 1), 5.0),
         "peak_age": peak_age,
         "log_trend3": log_trend3,
         "level_x_fav": level * fav,
         "level_x_sess": level * sess / 20.0,
         "level_x_grow": level * log_grow,
+        "log_launch": log_launch,
+        "log_debut": log_debut,
     }
     return [vals[name] for name in FEATURES]
 
@@ -187,18 +205,29 @@ class Model:
     def __init__(self, path=WEIGHTS_PATH):
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        self.base = data["base"]
-        self.lr = data["lr"]
-        self.trees = data["trees"]
+        # Ensemble format: {"models": [{"base", "lr", "trees"} ...]}.
+        # Old single-model files {"base", "lr", "trees"} still load.
+        if "models" in data:
+            self.models = [
+                (m["base"], m["lr"], m["trees"]) for m in data["models"]
+            ]
+        else:
+            self.models = [(data["base"], data["lr"], data["trees"])]
 
     def probability(self, features):
-        total = self.base
-        for tree in self.trees:
-            total += self.lr * _tree_predict(tree, features)
-        if total >= 0:
-            return 1.0 / (1.0 + math.exp(-total))
-        e = math.exp(total)
-        return e / (1.0 + e)
+        # Average the per-model probabilities (probability-averaged
+        # ensemble); a single-model file behaves exactly as before.
+        probs = []
+        for base, lr, trees in self.models:
+            total = base
+            for tree in trees:
+                total += lr * _tree_predict(tree, features)
+            if total >= 0:
+                probs.append(1.0 / (1.0 + math.exp(-total)))
+            else:
+                e = math.exp(total)
+                probs.append(e / (1.0 + e))
+        return sum(probs) / len(probs)
 
 
 def rank_snapshot(snapshot, model):
